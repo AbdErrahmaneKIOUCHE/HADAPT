@@ -1,0 +1,47 @@
+# HADAPT on the StreamSpot provenance-graph dataset (paper, Section 4).
+#
+#   hadapt run configs/streamspot.yaml                      # ALL, 25 % of benign graphs for training
+#   hadapt run configs/streamspot.yaml --subset GFC
+#   hadapt run configs/streamspot.yaml --M 50 --k 12
+name: streamspot
+
+dataset:
+  edges: data/streamspot-dataset-001.tsv
+  # 7 activities x 100 graphs; graph g belongs to activity g // 100.
+  classes:
+    - {name: youtube,           gids: "0-99"}
+    - {name: gmail,             gids: "100-199"}
+    - {name: vgame,             gids: "200-299"}
+    - {name: drive-by-download, gids: "300-399", attack: true}
+    - {name: download,          gids: "400-499"}
+    - {name: cnn,               gids: "500-599"}
+    - {name: java,              gids: "600-699", attack: true}
+  subsets:
+    ALL: [youtube, gmail, vgame, download, cnn]
+    GFC: [gmail, vgame, cnn]
+    YDC: [youtube, download, cnn]
+    YDG: [youtube, download, gmail]
+
+experiment:
+  subset: ALL
+  tau: 0.25             # 25 % of the benign graphs for training (Section 4.1)
+  attack_rate: null     # e.g. 0.05 to keep at most 5 % of attack graphs in the test set
+  tuning_fraction: 0.0  # e.g. 0.05 to hold out 5 % of the graphs to tune M and k (Section 4.2)
+  seed: 0
+
+embedding:
+  M: 25                 # Table 1
+  k: 20                 # Figure 4
+  hash: polynomial
+
+model:
+  n_estimators: 100
+  contamination: 0.2
+  validation_fraction: 0.2
+  threshold: contamination
+  train_on_prefixes: false
+  normalize: none
+
+stream:
+  group_size: null      # all test graphs evolve simultaneously
+  snapshot_every: 10000

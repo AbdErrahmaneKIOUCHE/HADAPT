@@ -1,0 +1,24 @@
+# Small synthetic stream to try the pipeline in a few seconds:
+#
+#   hadapt synthetic --out data/synthetic.tsv
+#   hadapt run configs/synthetic.yaml
+name: synthetic
+
+dataset:
+  edges: data/synthetic.tsv
+  classes:
+    - {name: benign-0, gids: "0-19"}
+    - {name: benign-1, gids: "20-39"}
+    - {name: benign-2, gids: "40-59"}
+    - {name: attack-0, gids: "60-79", attack: true}
+
+experiment:
+  tau: 0.5
+  seed: 0
+
+embedding:
+  M: 25
+  k: 20
+
+stream:
+  snapshot_every: 1000

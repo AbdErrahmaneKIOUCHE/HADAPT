@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hadapt"
+version = "2.0.0"
+description = "HADAPT: hash-based detection of advanced persistent threats in streams of heterogeneous graphs"
+readme = "README.md"
+authors = [{ name = "Abd Errahmane Kiouche" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.22",
+    "scikit-learn>=1.1",
+    "pyarrow>=10",
+    "pyyaml>=5.4",
+    "matplotlib>=3.5",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+hadapt = "hadapt.cli:main"
+
+[project.urls]
+Paper = "https://doi.org/10.1007/s10489-024-05475-1"
+
+[tool.setuptools]
+packages = ["hadapt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

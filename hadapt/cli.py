@@ -1,0 +1,168 @@
+"""Command-line interface: `hadapt <command> ...` (or `python -m hadapt ...`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+
+from .config import Dataset, load_config
+
+
+def _overrides(args) -> List[str]:
+    out = list(args.set or [])
+    for key, path in (("subset", "experiment.subset"), ("tau", "experiment.tau"), ("seed", "experiment.seed"),
+                      ("M", "embedding.M"), ("k", "embedding.k"), ("edges", "dataset.edges")):  # fmt: skip
+        value = getattr(args, key, None)
+        if value is not None:
+            out.append(f"{path}={value}")
+    return out
+
+
+def cmd_run(args) -> int:
+    from .pipeline import default_run_name, run_experiment
+
+    cfg = load_config(args.config, _overrides(args))
+    run_dir = Path(args.out) if args.out else Path(args.runs_dir) / default_run_name(cfg)
+    run_experiment(cfg, run_dir, echo=not args.quiet, cache_dir=Path(args.cache) if args.cache else None)
+    print(f"results written to {run_dir}")
+    return 0
+
+
+def _fmt(x) -> str:
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return "-"
+    return f"{x:.3f}" if isinstance(x, float) else str(x)
+
+
+def cmd_summarize(args) -> int:
+    """Markdown table of the static (end of stream) results of several runs."""
+    header = ["run", "subset", "M", "k", "seed", "AUC", "BACC", "PR", "F1", "FPR", "FNR", "AP", "mean AUC",
+              "tuning AUC", "edges/s"]
+    rows = []
+    for run in args.runs:
+        p = Path(run) / "summary.json"
+        if not p.exists():
+            continue
+        with open(p) as fh:
+            s = json.load(fh)
+        e, f = s["experiment"], s["static"]
+        rows.append([s["run"], e.get("subset") or "-", e["M"], e["k"], e["seed"]]
+                    + [f.get(m) for m in ("auc", "bacc", "precision", "f1", "fpr", "fnr", "ap")]
+                    + [s["mean_over_stream"]["auc"], s.get("tuning", {}).get("auc"),
+                       int(round(s["edges_per_second"]))])
+    print("| " + " | ".join(header) + " |")
+    print("|" + "|".join("---" for _ in header) + "|")
+    for r in rows:
+        print("| " + " | ".join(_fmt(x) for x in r) + " |")
+    if args.json:
+        with open(args.json, "w") as fh:
+            json.dump([dict(zip(header, r)) for r in rows], fh, indent=2)
+    return 0
+
+
+def cmd_sample(args) -> int:
+    """Extracts a small sub-stream (a few graphs per class, truncated) and its configuration."""
+    import yaml
+
+    from .data import load_edges, write_edges
+
+    cfg = load_config(args.config, _overrides(args))
+    dataset = Dataset(cfg, Path(cfg["_config_dir"]))
+    rng = np.random.default_rng(int(cfg["experiment"]["seed"]))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    gids, classes = [], []
+    for c, spec in zip(dataset.classes, cfg["dataset"]["classes"]):
+        chosen = sorted(int(g) for g in rng.choice(c.gids, size=min(args.graphs_per_class, len(c.gids)),
+                                                   replace=False))
+        gids += chosen
+        classes.append({**spec, "gids": ",".join(map(str, chosen))})
+    es = load_edges(dataset.edges, gids, verbose=True)
+    n = write_edges(es, out, gids, args.max_edges)
+    sample_cfg = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    sample_cfg["name"] = f"{cfg.get('name', 'experiment')}-sample"
+    sample_cfg["dataset"] = {**cfg["dataset"], "edges": str(out), "classes": classes}
+    sample_cfg["stream"] = {**cfg["stream"], "snapshot_every": args.snapshot_every}
+    cfg_path = out.with_suffix(".yaml")
+    with open(cfg_path, "w") as fh:
+        yaml.safe_dump(sample_cfg, fh, sort_keys=False)
+    print(f"wrote {n} edges of {len(gids)} graphs to {out} and the configuration {cfg_path}")
+    print(f"run it with: hadapt run {cfg_path}")
+    return 0
+
+
+def cmd_synthetic(args) -> int:
+    from .synthetic import generate
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    classes = generate(out, n_benign=args.benign, n_attack=args.attack, graphs_per_class=args.graphs_per_class,
+                       seed=args.seed)
+    print(f"wrote {out}")
+    for c in classes:
+        print(f"  {c['name']:<10} gids {c['gids']:<10} {'attack' if c['attack'] else 'benign'}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="hadapt", description="HADAPT: APT detection in streams of labeled graphs")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def common(sp):
+        sp.add_argument("config", help="YAML configuration file (see configs/)")
+        sp.add_argument("--set", action="append", metavar="SECTION.KEY=VALUE", help="override a configuration value")
+        sp.add_argument("--subset", help="benign subset (ALL, GFC, YDC, YDG)")
+        sp.add_argument("--tau", type=float, help="fraction of benign graphs used for training")
+        sp.add_argument("--M", type=int, help="size of the histogram vectors")
+        sp.add_argument("--k", type=int, help="length of the hashed substrings")
+        sp.add_argument("--seed", type=int, help="random seed")
+        sp.add_argument("--edges", help="edge stream to use instead of dataset.edges")
+
+    sp = sub.add_parser("run", help="run a full experiment")
+    common(sp)
+    sp.add_argument("--out", help="run directory (default: <runs-dir>/<auto name>)")
+    sp.add_argument("--runs-dir", default="runs")
+    sp.add_argument("--cache", help="directory where the parsed edge stream is cached")
+    sp.add_argument("--quiet", action="store_true")
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("summarize", help="Markdown table of the results of several runs")
+    sp.add_argument("runs", nargs="+")
+    sp.add_argument("--json")
+    sp.set_defaults(func=cmd_summarize)
+
+    sp = sub.add_parser("sample", help="extract a small sub-stream for quick tests")
+    common(sp)
+    sp.add_argument("--out", required=True)
+    sp.add_argument("--graphs-per-class", type=int, default=10)
+    sp.add_argument("--max-edges", type=int, default=20000, help="keep the first N edges of each graph (0 = all)")
+    sp.add_argument("--snapshot-every", type=int, default=1000)
+    sp.set_defaults(func=cmd_sample)
+
+    sp = sub.add_parser("synthetic", help="generate a small synthetic stream")
+    sp.add_argument("--out", default="data/synthetic.tsv")
+    sp.add_argument("--benign", type=int, default=3)
+    sp.add_argument("--attack", type=int, default=1)
+    sp.add_argument("--graphs-per-class", type=int, default=20)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.set_defaults(func=cmd_synthetic)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"hadapt: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
