@@ -1,0 +1,24 @@
+# Datasets (download separately, see data/README.md)
+data/*.tsv
+data/*.tsv.gz
+data/samples/
+cache/
+
+# Run artefacts
+runs/
+
+# Paper PDF (published by Springer, see the DOI in README.md)
+*.pdf
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# OS / editor
+*:Zone.Identifier
+.DS_Store
+.idea/
+.vscode/
