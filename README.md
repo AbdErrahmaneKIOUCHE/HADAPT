@@ -14,8 +14,8 @@ This repository contains the implementation of HADAPT, introduced in
 
 HADAPT monitors a stream of edges `<src, src type, dst, dst type, edge type, graph id>` coming from many graphs that
 evolve at the same time (e.g. the system-call graphs of the processes of a host) and flags, in real time, the graphs
-whose activity deviates from benign behaviour. Each graph is summarised by an `M`-dimensional histogram of hashed
-substrings that is updated in `O(k)` per edge and stored in `O(M + k)` memory, and scored by an Isolation Forest
+whose activity deviates from benign behaviour. Each graph is summarised by an $M$-dimensional histogram of hashed
+substrings that is updated in $O(k)$ per edge and stored in $O(M + k)$ memory, and scored by an Isolation Forest
 trained on benign graphs. On the StreamSpot dataset, HADAPT ranks every attack graph above every benign graph
 (AUC = 1.000 on the ALL, GFC and YDC sub-datasets over 5 random splits), misses none of them and raises an alarm on
 0.1-1.1 % of the benign graphs, while processing about 2 million edges per second.
@@ -41,31 +41,57 @@ trained on benign graphs. On the StreamSpot dataset, HADAPT ranks every attack g
 
 ```mermaid
 flowchart LR
-    E((edge of G)) --> W["w_e = code + type(src) + type(dst) + type(e)<br/>code: 0 same edge, 1 same star, 2 new star"]
+    E((edge of G)) --> W["w<sub>e</sub> = code + type(src) + type(dst) + type(e)<br/>code: 0 same edge, 1 same star, 2 new star"]
     W --> B["window of the last k/4 edges of G"]
-    B --> H["z_G[h(window) mod M] += 1"]
-    H --> T["log(1 + z_G), L2-normalised"]
+    B --> H["z<sub>G</sub>[h(window) mod M] += 1"]
+    H --> T["log(1 + z<sub>G</sub>), L2-normalised"]
     T --> F["Isolation Forest<br/>(trained on benign graphs)"]
     F -->|"score >= threshold"| A[APT alert]
     F -->|otherwise| N[normal]
 ```
 
-1. **Edge encoding.** Every edge is written as four symbols: a structural/temporal code followed by the types of its
-   source, destination and edge. The code compares the edge with the previous edge of the same graph: `0` the same
-   edge is repeated (e.g. brute force, read/write loops), `1` one endpoint changed (the activity stays in the same
-   star), `2` both endpoints changed (the activity moves to another star). A graph is thus a string that grows by
-   four symbols per edge.
-2. **Hashing.** Each time an edge arrives, the substring made of the last `k` symbols (the last `k / 4` edges) is
-   hashed with a universal polynomial string hash `h(s) = sum_i c_i a^(n-i) mod p` (random `a`, `p = 2^31 - 1`)
-   into one of `M` buckets, whose counter in the histogram `z_G` is incremented (`k`-shingling). Only the last
-   `k / 4` edges and the histogram are kept: `O(k)` time per edge and `O(M + k)` memory per graph.
-3. **Comparison.** Graphs are compared through `log(1 + z_G)` normalised to unit length: the cosine similarity of
-   their damped histograms, which ignores the size of the graphs and the few substrings repeated thousands of times.
-4. **Detection.** An Isolation Forest is trained on the transformed histograms of benign graphs. Its decision
-   threshold is calibrated without attacks: every training graph is scored by a forest that did not see it
-   (5-fold cross-validation) and the threshold is the mean + 3 standard deviations of these benign scores (by
-   Cantelli's inequality, at most 10 % of benign graphs exceed it, in practice almost none). In the stream, a graph
-   is re-scored each time its histogram changes and flagged as an APT when its score reaches the threshold.
+**1. Edge encoding.** The $t$-th edge $`e_t = (u_t, v_t)`$ of a graph is written as four symbols: a
+structural/temporal code followed by the types of its source, destination and edge,
+
+```math
+w_t = c_t \;\, \mathrm{type}(u_t) \;\, \mathrm{type}(v_t) \;\, \mathrm{type}(e_t),
+\qquad
+c_t = [\, u_t \neq u_{t-1} \,] + [\, v_t \neq v_{t-1} \,] \in \{0, 1, 2\}.
+```
+
+The code compares the edge with the previous edge of the same graph: $0$ the same edge is repeated (e.g. brute
+force, read/write loops), $1$ one endpoint changed (the activity stays in the same star), $2$ both endpoints
+changed (the activity moves to another star). A graph is thus a string $`w_1 w_2 \cdots w_t`$ that grows by four
+symbols per edge.
+
+**2. Hashing.** Each time an edge arrives, the substring $`s = s_1 \cdots s_k`$ made of the last $k$ symbols (the
+last $k/4$ edges) is hashed with a universal polynomial string hash and the corresponding counter of the
+histogram $`z_G \in \mathbb{N}^M`$ is incremented ($k$-shingling):
+
+```math
+h(s) = \Big( \sum_{i=1}^{k} s_i \, a^{k-i} \Big) \bmod p,
+\qquad
+z_G\big[\, h(s) \bmod M \,\big] \leftarrow z_G\big[\, h(s) \bmod M \,\big] + 1,
+```
+
+with a random $`a`$ and $`p = 2^{31} - 1`$. Only the last $k/4$ edges and the histogram are kept: $O(k)$ time
+per edge and $O(M + k)$ memory per graph.
+
+**3. Comparison.** Graphs are compared through their damped, normalised histograms
+
+```math
+x_G = \frac{\log(1 + z_G)}{\lVert \log(1 + z_G) \rVert_2},
+```
+
+i.e. the cosine similarity of $`\log(1 + z_G)`$, which ignores the size of the graphs and the few substrings
+repeated thousands of times.
+
+**4. Detection.** An Isolation Forest is trained on the vectors $`x_G`$ of benign graphs. Its decision threshold is
+calibrated without attacks: every training graph is scored by a forest that did not see it (5-fold
+cross-validation) and, with $\mu$ and $\sigma$ the mean and standard deviation of these benign scores, the threshold
+is $`\theta = \mu + 3\sigma`$. By Cantelli's inequality, a benign score exceeds it with probability at most
+$`1 / (1 + 3^2) = 10\%`$ (in practice almost never). In the stream, a graph is re-scored each time its histogram
+changes and flagged as an APT when its score reaches $\theta$.
 
 ## Installation
 
@@ -159,19 +185,19 @@ looks like every other one; attacks become separable after a few thousand edges 
 incomplete. The processing rate counts the embedding of the test edges and the scoring of the graphs whose histogram
 changed, every 10,000 edges (Intel i7-13700).
 
-Sensitivity to the parameters (ALL, split 0, static evaluation): the results are stable for a wide range of `M` and `k`.
+Sensitivity to the parameters (ALL, split 0, static evaluation): the results are stable for a wide range of $M$ and $k$.
 
 | | AUC | BACC | FPR | FNR |
 |---|---|---|---|---|
-| `M = 32` | 0.995 | 0.996 | 0.008 | 0.000 |
-| `M = 128` | 1.000 | 0.995 | 0.011 | 0.000 |
-| `M = 512` (default) | 1.000 | 0.999 | 0.003 | 0.000 |
-| `M = 2048` | 1.000 | 1.000 | 0.000 | 0.000 |
-| `k = 4` (1 edge) | 1.000 | 0.996 | 0.008 | 0.000 |
-| `k = 8` (2 edges) | 0.998 | 0.996 | 0.008 | 0.000 |
-| `k = 12` (3 edges) | 1.000 | 0.997 | 0.005 | 0.000 |
-| `k = 20` (5 edges, default) | 1.000 | 0.999 | 0.003 | 0.000 |
-| `k = 40` (10 edges) | 1.000 | 0.999 | 0.003 | 0.000 |
+| $M = 32$ | 0.995 | 0.996 | 0.008 | 0.000 |
+| $M = 128$ | 1.000 | 0.995 | 0.011 | 0.000 |
+| $M = 512$ (default) | 1.000 | 0.999 | 0.003 | 0.000 |
+| $M = 2048$ | 1.000 | 1.000 | 0.000 | 0.000 |
+| $k = 4$ (1 edge) | 1.000 | 0.996 | 0.008 | 0.000 |
+| $k = 8$ (2 edges) | 0.998 | 0.996 | 0.008 | 0.000 |
+| $k = 12$ (3 edges) | 1.000 | 0.997 | 0.005 | 0.000 |
+| $k = 20$ (5 edges, default) | 1.000 | 0.999 | 0.003 | 0.000 |
+| $k = 40$ (10 edges) | 1.000 | 0.999 | 0.003 | 0.000 |
 
 ## Configuration
 
@@ -194,7 +220,7 @@ Experiments are described by YAML files ([`configs/`](configs)); any value can b
 | `embedding.window` | `sliding` | `sliding` (one substring per edge) or `tumbling` (consecutive, non-overlapping substrings) |
 | `embedding.hash` | `polynomial` | `polynomial` or `legacy` (hash of the original script) |
 | `model.n_estimators` | `200` | trees of the Isolation Forest |
-| `model.normalize` | `log` | `log` (log(1 + z), L2-normalised), `l2`, `l1` or `none` (raw counts) |
+| `model.normalize` | `log` | `log` ($`\log(1 + z)`$, L2-normalised), `l2`, `l1` or `none` (raw counts) |
 | `model.threshold` | `cantelli` | `cantelli` (mean + `num_devs` std of out-of-fold benign scores), `contamination` (threshold of the forest) or `validation_quantile` |
 | `model.num_devs` | `3.0` | `cantelli`: number of standard deviations |
 | `model.cv_folds` | `5` | `cantelli`: folds used to score the training graphs out-of-fold |
@@ -206,7 +232,7 @@ Experiments are described by YAML files ([`configs/`](configs)); any value can b
 | `stream.group_size` | `null` | graphs arriving together (`null` = all test graphs at once) |
 | `stream.snapshot_every` | `10000` | edges between two evaluation snapshots |
 
-`configs/streamspot_original.yaml` holds the settings of the original script (tumbling windows, `M = 25`, raw
+`configs/streamspot_original.yaml` holds the settings of the original script (tumbling windows, $M = 25$, raw
 counts, 100 trees, threshold of the forest with `contamination = 0.2`). A configuration can inherit from another
 one with `extends: other.yaml`.
 
@@ -244,8 +270,8 @@ for gid, src, src_type, dst, dst_type, e_type in stream:          # your edge so
         print("APT alert on graph", gid)
 ```
 
-`OnlineEmbedder` keeps, for each graph, its last `k / 4` edges and its histogram, and updates the histogram in
-`O(k)` per edge.
+`OnlineEmbedder` keeps, for each graph, its last $k/4$ edges and its histogram, and updates the histogram in
+$O(k)$ per edge.
 
 ## Repository layout
 
@@ -269,17 +295,16 @@ data/             datasets (not versioned)
 ## Changes with respect to the article and the original script
 
 This implementation keeps the principle of HADAPT (edge encoding with structural/temporal codes, hashing of
-`k`-symbol substrings into a constant-size histogram, Isolation Forest trained on benign graphs) and changes the
+$k$-symbol substrings into a constant-size histogram, Isolation Forest trained on benign graphs) and changes the
 following points, which were chosen on development splits (see the protocol above):
 
-* **Sliding substrings.** A substring is hashed for every edge (the last `k / 4` edges) instead of cutting the string
+* **Sliding substrings.** A substring is hashed for every edge (the last $k/4$ edges) instead of cutting the string
   into consecutive, non-overlapping substrings: the histogram no longer depends on where the cuts fall, and it gets
-  one count per edge. The cost per edge (`O(k)`) and the memory per graph (`O(M + k)`) are unchanged.
-* **Larger histograms**: `M = 512` instead of 25, i.e. fewer collisions between substrings.
-* **Damped, normalised histograms**: `log(1 + z_G)` normalised to unit length, i.e. graphs are compared with the cosine
-  similarity of their damped histograms; with raw counts the size of a graph dominates its histogram.
-* **Calibrated threshold**: mean + 3 standard deviations of the out-of-fold scores of the benign training graphs,
-  instead of the threshold implied by `contamination = 0.2` (which, by construction, flags about 20 % of benign
+  one count per edge. The cost per edge, $`O(k)`$, and the memory per graph, $`O(M + k)`$, are unchanged.
+* **Larger histograms**: $M = 512$ instead of 25, i.e. fewer collisions between substrings.
+* **Damped, normalised histograms**: $`\log(1 + z_G)`$ normalised to unit length, i.e. graphs are compared with the
+  cosine similarity of their damped histograms; with raw counts the size of a graph dominates its histogram.
+* **Calibrated threshold**: $`\mu + 3\sigma`$ of the out-of-fold scores of the benign training graphs, instead of the threshold implied by `contamination = 0.2` (which, by construction, flags about 20 % of benign
   graphs).
 * **200 trees** instead of 100, trained on all the training graphs.
 
