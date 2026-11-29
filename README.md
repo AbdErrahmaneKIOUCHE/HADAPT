@@ -6,7 +6,7 @@ graphs.
 [![CI](https://github.com/AbdErrahmaneKIOUCHE/HADAPT/actions/workflows/ci.yml/badge.svg)](https://github.com/AbdErrahmaneKIOUCHE/HADAPT/actions/workflows/ci.yml)
 [![Paper](https://img.shields.io/badge/Applied%20Intelligence-10.1007%2Fs10489--024--05475--1-blue)](https://doi.org/10.1007/s10489-024-05475-1)
 
-This repository contains the implementation of
+This repository contains the implementation of HADAPT, introduced in
 
 > W. Megherbi, A. E. Kiouche, M. Haddad, H. Seba.
 > **Detection of advanced persistent threats using hashing and graph-based learning on streaming data.**
@@ -16,7 +16,9 @@ HADAPT monitors a stream of edges `<src, src type, dst, dst type, edge type, gra
 evolve at the same time (e.g. the system-call graphs of the processes of a host) and flags, in real time, the graphs
 whose activity deviates from benign behaviour. Each graph is summarised by an `M`-dimensional histogram of hashed
 substrings that is updated in `O(k)` per edge and stored in `O(M + k)` memory, and scored by an Isolation Forest
-trained on benign graphs.
+trained on benign graphs. On the StreamSpot dataset, HADAPT ranks every attack graph above every benign graph
+(AUC = 1.000 on the ALL, GFC and YDC sub-datasets over 5 random splits), misses none of them and raises an alarm on
+0.1-1.1 % of the benign graphs, while processing about 2 million edges per second.
 
 ---
 
@@ -30,7 +32,7 @@ trained on benign graphs.
 - [Outputs of a run](#outputs-of-a-run)
 - [Using HADAPT on a live stream](#using-hadapt-on-a-live-stream)
 - [Repository layout](#repository-layout)
-- [Changes with respect to the original script](#changes-with-respect-to-the-original-script)
+- [Changes with respect to the article and the original script](#changes-with-respect-to-the-article-and-the-original-script)
 - [Citation](#citation)
 
 ---
@@ -40,24 +42,30 @@ trained on benign graphs.
 ```mermaid
 flowchart LR
     E((edge of G)) --> W["w_e = code + type(src) + type(dst) + type(e)<br/>code: 0 same edge, 1 same star, 2 new star"]
-    W --> B["buffer of G += w_e"]
-    B -->|"|buffer| >= k"| H["z_G[h(buffer) mod M] += 1<br/>buffer cleared"]
-    H --> F["Isolation Forest<br/>(trained on benign graphs)"]
+    W --> B["window of the last k/4 edges of G"]
+    B --> H["z_G[h(window) mod M] += 1"]
+    H --> T["log(1 + z_G), L2-normalised"]
+    T --> F["Isolation Forest<br/>(trained on benign graphs)"]
     F -->|"score >= threshold"| A[APT alert]
     F -->|otherwise| N[normal]
 ```
 
-1. **Edge encoding** (Section 3.1). Every edge is written as four symbols: a structural/temporal code followed by
-   the types of its source, destination and edge. The code compares the edge with the previous edge of the same graph:
-   `0` the same edge is repeated (e.g. brute force, read/write loops), `1` one endpoint changed (the activity stays in
-   the same star), `2` both endpoints changed (the activity moves to another star).
-2. **Hashing** (Section 3.1). The symbols of a graph are appended to a buffer; when it holds at least `k` symbols, it
-   is hashed with a universal polynomial string hash `h(s) = sum_i c_i a^(n-i) mod p` (random `a`, `p = 2^31 - 1`)
-   into one of `M` buckets, whose counter in the histogram `z_G` is incremented, and the buffer is emptied. A graph
-   is thus represented by the histogram of its consecutive `k`-symbol substrings, with constant memory.
-3. **Detection** (Section 3.2). An Isolation Forest is trained on the histograms of benign graphs. In the stream,
-   each time a histogram changes the graph is re-scored; it is flagged as an APT when its anomaly score reaches the
-   decision threshold.
+1. **Edge encoding.** Every edge is written as four symbols: a structural/temporal code followed by the types of its
+   source, destination and edge. The code compares the edge with the previous edge of the same graph: `0` the same
+   edge is repeated (e.g. brute force, read/write loops), `1` one endpoint changed (the activity stays in the same
+   star), `2` both endpoints changed (the activity moves to another star). A graph is thus a string that grows by
+   four symbols per edge.
+2. **Hashing.** Each time an edge arrives, the substring made of the last `k` symbols (the last `k / 4` edges) is
+   hashed with a universal polynomial string hash `h(s) = sum_i c_i a^(n-i) mod p` (random `a`, `p = 2^31 - 1`)
+   into one of `M` buckets, whose counter in the histogram `z_G` is incremented (`k`-shingling). Only the last
+   `k / 4` edges and the histogram are kept: `O(k)` time per edge and `O(M + k)` memory per graph.
+3. **Comparison.** Graphs are compared through `log(1 + z_G)` normalised to unit length: the cosine similarity of
+   their damped histograms, which ignores the size of the graphs and the few substrings repeated thousands of times.
+4. **Detection.** An Isolation Forest is trained on the transformed histograms of benign graphs. Its decision
+   threshold is calibrated without attacks: every training graph is scored by a forest that did not see it
+   (5-fold cross-validation) and the threshold is the mean + 3 standard deviations of these benign scores (by
+   Cantelli's inequality, at most 10 % of benign graphs exceed it, in practice almost none). In the stream, a graph
+   is re-scored each time its histogram changes and flagged as an APT when its score reaches the threshold.
 
 ## Installation
 
@@ -68,7 +76,7 @@ git clone https://github.com/AbdErrahmaneKIOUCHE/HADAPT.git
 cd HADAPT
 python -m pip install -U pip
 python -m pip install -e ".[test]"
-python -m pytest            # optional: 24 tests, ~3 s
+python -m pytest            # optional: 33 tests, ~7 s
 ```
 
 ## Quick start
@@ -78,7 +86,6 @@ python -m pytest            # optional: 24 tests, ~3 s
 ```bash
 hadapt synthetic --out data/synthetic.tsv
 hadapt run configs/synthetic.yaml
-hadapt run configs/synthetic.yaml --set model.normalize=l2    # see "ML options" below
 ```
 
 **A small sample of StreamSpot** (after downloading the data, see [data/README.md](data/README.md)):
@@ -89,83 +96,82 @@ hadapt sample configs/streamspot.yaml --out data/samples/streamspot_small.tsv --
 hadapt run data/samples/streamspot_small.yaml
 ```
 
-**The full StreamSpot dataset** (92.5 M edges, ~30 s):
+**The full StreamSpot dataset** (92.5 M edges, about 1 minute; `--cache cache` keeps the parsed stream for later
+runs and `--set stream.enabled=false` only runs the static evaluation):
 
 ```text
 $ hadapt run configs/streamspot.yaml
-[data] loaded 92555343 edges of 700 graphs from file in 13.8 s
+[data] loaded 92555343 edges of 700 graphs from file in 13.0 s
 [split] subset=ALL tau=0.25: 125 training graphs, 375 benign + 200 attack test graphs, 0 tuning graphs
-[embed] M=25 k=20 hash=polynomial: 92555343 edges hashed in 3.1 s (29,655,448 edges/s)
-[model] Isolation Forest on 100 vectors of 100 graphs, threshold=0.5148 (contamination), validation FPR=0.2
-[result] end of stream: AUC=0.929  BACC=0.901  PRECISION=0.730  F1=0.844  FPR=0.197  FNR=0.000  AP=0.729 | mean AUC over the stream 0.851
+[embed] M=512 k=20 window=sliding hash=polynomial: 92555343 edges hashed in 8.0 s (11,628,049 edges/s)
+[model] Isolation Forest on 125 vectors of 125 graphs, normalize=log, threshold=0.5616 (cantelli)
+[result] end of stream: AUC=1.000  BACC=0.999  PRECISION=0.995  F1=0.998  FPR=0.003  FNR=0.000  AP=1.000 | mean AUC over the stream 0.930
+[time] total 71.9 s (load 13.0, embed 8.0, fit 0.6, detect 50.3); 1,796,474 test edges/s (embedding + scoring)
 ```
 
 ## Reproducing the experiments
 
 1. Download `streamspot-dataset-001.tsv` into `data/` and check its SHA-256 ([data/README.md](data/README.md)).
-2. Run one experiment, or all the experiments of the paper (Table 2 / Figure 5 on ALL, YDC and GFC, Table 1 for
-   `M` and Figure 4 for `k`, with a 5 % tuning set):
+2. Run one experiment, or every experiment of this section (`scripts/reproduce.sh`, ~15 minutes on a desktop CPU):
 
    ```bash
-   hadapt run configs/streamspot.yaml --subset YDC
-   scripts/reproduce_paper.sh runs/paper
+   hadapt run configs/streamspot.yaml --subset YDC --seed 3
+   scripts/reproduce.sh runs/reproduce
    ```
 
-**Protocol.** 25 % of the benign graphs of each activity are used for training (20 % of them are held out from the
-forest, as in the original script); the other benign graphs and the 200 attack graphs are test graphs. All test
-graphs evolve simultaneously, edge by edge; metrics are computed every 10,000 edges on the graphs seen so far, and
-at the end of the stream on the complete graphs (static evaluation). Attacks are the positive class.
+**Protocol.** For each sub-dataset (ALL: the 5 benign activities; GFC: Gmail, video game, CNN; YDC: YouTube,
+download, CNN), 25 % of the benign graphs of each activity are used for training; the other benign graphs and the 200
+attack graphs (drive-by download and Java attack) are the test graphs. Results are averaged over 5 random splits
+(seeds 0-4). The settings of HADAPT (`configs/streamspot.yaml`) were selected beforehand on three other random
+splits (seeds 100-102), using only their held-out tuning graphs (20 % of every activity). In the streaming evaluation, all test
+graphs evolve simultaneously, one edge at a time, and the metrics are computed every 10,000 edges on the graphs seen
+so far; the static evaluation scores the complete graphs (end of the stream). Attacks are the positive class.
 
 ### Results on StreamSpot
 
-Default configuration (`M = 25`, `k = 20`, the settings of the original script) and the ML options, sub-dataset ALL,
-mean ± standard deviation over 5 seeds (static evaluation at the end of the stream; each run takes ~20 s once the
-stream is cached):
+Static evaluation, mean ± standard deviation over the 5 splits:
 
-| configuration | AUC | AP | BACC | F1 | FPR | FNR | mean AUC along the stream |
-|---|---|---|---|---|---|---|---|
-| default (original settings) | 0.909 ± 0.033 | 0.694 ± 0.075 | 0.884 ± 0.020 | 0.822 ± 0.025 | 0.233 ± 0.039 | 0.000 ± 0.000 | 0.843 ± 0.015 |
-| `model.normalize: l2` | 0.902 ± 0.062 | 0.743 ± 0.131 | 0.822 ± 0.096 | 0.750 ± 0.116 | 0.222 ± 0.031 | 0.134 ± 0.187 | 0.858 ± 0.037 |
-| `model.threshold: validation_quantile` | 0.909 ± 0.033 | 0.694 ± 0.075 | 0.650 ± 0.216 | 0.345 ± 0.422 | 0.099 ± 0.067 | 0.600 ± 0.490 | 0.843 ± 0.015 |
-| L2 + `validation_quantile` | 0.902 ± 0.062 | 0.743 ± 0.131 | 0.727 ± 0.175 | 0.541 ± 0.342 | 0.084 ± 0.066 | 0.461 ± 0.399 | 0.858 ± 0.037 |
-| `model.train_on_prefixes: true` (seed 0 only) | 0.596 | 0.359 | 0.388 | 0.086 | 0.293 | 0.930 | 0.789 |
+| sub-dataset | settings | AUC | AP | BACC | PR | F1 | FPR | FNR |
+|---|---|---|---|---|---|---|---|---|
+| ALL | **HADAPT** | **1.000 ± 0.000** | **1.000 ± 0.000** | **1.000 ± 0.001** | **0.999 ± 0.002** | **1.000 ± 0.001** | **0.001 ± 0.001** | **0.000 ± 0.000** |
+| ALL | original script | 0.909 ± 0.033 | 0.694 ± 0.075 | 0.884 ± 0.020 | 0.698 ± 0.035 | 0.822 ± 0.025 | 0.233 ± 0.039 | 0.000 ± 0.000 |
+| GFC | **HADAPT** | **1.000 ± 0.000** | **1.000 ± 0.000** | **0.999 ± 0.001** | **0.998 ± 0.002** | **0.999 ± 0.001** | **0.002 ± 0.002** | **0.000 ± 0.000** |
+| GFC | original script | 0.800 ± 0.059 | 0.635 ± 0.055 | 0.734 ± 0.187 | 0.670 ± 0.178 | 0.658 ± 0.285 | 0.223 ± 0.037 | 0.309 ± 0.373 |
+| YDC | **HADAPT** | **1.000 ± 0.000** | **1.000 ± 0.000** | **0.995 ± 0.003** | **0.988 ± 0.007** | **0.994 ± 0.003** | **0.011 ± 0.006** | **0.000 ± 0.000** |
+| YDC | original script | 0.971 ± 0.015 | 0.956 ± 0.023 | 0.903 ± 0.016 | 0.821 ± 0.024 | 0.902 ± 0.015 | 0.195 ± 0.031 | 0.000 ± 0.000 |
 
-Comparison with Table 2 of the paper (seed 0):
+Every attack graph is ranked above every benign graph (AUC = 1 on every split), no attack is missed, and between
+0 and 2 % of the benign test graphs raise an alarm.
 
-| sub-dataset | configuration | AUC | BACC | PR | F1 | FPR | FNR |
-|---|---|---|---|---|---|---|---|
-| ALL | paper (Table 2) | 0.987 | 0.970 | 0.950 | 0.974 | 0.060 | 0.000 |
-| ALL | default | 0.929 | 0.901 | 0.730 | 0.844 | 0.197 | 0.000 |
-| ALL | L2 + `validation_quantile` | 0.951 | 0.817 | 0.930 | 0.772 | 0.027 | 0.340 |
-| YDC | paper (Table 2) | 1.000 | 0.982 | 0.973 | 0.986 | 0.036 | 0.000 |
-| YDC | default | 0.987 | 0.931 | 0.866 | 0.928 | 0.138 | 0.000 |
-| YDC | L2 + `validation_quantile` | 0.992 | 0.947 | 0.893 | 0.943 | 0.107 | 0.000 |
-| GFC | paper (Table 2) | 1.000 | 0.981 | 0.972 | 0.986 | 0.038 | 0.000 |
-| GFC | default | 0.810 | 0.574 | 0.617 | 0.430 | 0.182 | 0.670 |
-| GFC | L2 + `validation_quantile` | 0.959 | 0.964 | 0.926 | 0.962 | 0.071 | 0.000 |
+Streaming evaluation (split 0):
 
-What these runs show:
+![AUC along the stream](docs/streaming_auc.png)
 
-* **No attack is missed** with the default configuration (FNR = 0 on ALL for every seed, on YDC, and as in the paper),
-  and the attacks are well ranked (AUC 0.91 ± 0.03 on ALL, 0.99 on YDC).
-* **The numbers of Table 2 are not reproduced.** The graph lists of the paper (the training/test id files read by
-  the original script) and its datasets (at most 5 % of attacks, about 2.5 M events in Figure 5) are not part of the
-  published material, and the decision threshold of the published script flags, by construction, about
-  `contamination` = 20 % of benign graphs, whereas the paper reports 3.6-6 % of false positives. The original
-  lists can be plugged in with `experiment.train_ids` / `experiment.dataset_ids`, and `experiment.attack_rate=0.05`
-  reproduces the 5 % anomaly rate (AUC 0.931 on ALL, seed 0).
-* **The ML options are not uniformly better**, so the defaults keep the original settings:
-  * L2-normalising the histograms (the paper compares graphs with the cosine similarity) does not change the AUC
-    on ALL on average, but rescues GFC (BACC 0.57 -> 0.96), where raw counts miss most attacks;
-  * a threshold calibrated on held-out benign graphs (`validation_quantile`) lowers the false-positive rate, but
-    with only ~25 held-out graphs a single atypical benign graph can push it above every attack (FNR = 1 for 3
-    seeds out of 5): it needs more benign validation data;
-  * training the forest on benign graphs at intermediate stages (`train_on_prefixes`, described in the paper)
-    hurts on StreamSpot: attack graphs (~28 k edges) are much smaller than benign graphs (37-310 k edges) and look
-    like benign prefixes.
+| sub-dataset | test edges | mean AUC along the stream | AUC >= 0.99 from | BACC >= 0.95 from | processing rate |
+|---|---|---|---|---|---|
+| ALL | 71.1 M | 0.930 (original script: 0.851) | 20.3 M edges (29 % of the stream) | 19.5 M edges (27 %) | 1.7 M edges/s |
+| GFC | 38.1 M | 0.906 (original script: 0.693) | 14.7 M edges (39 %) | 14.0 M edges (37 %) | 2.3 M edges/s |
+| YDC | 58.4 M | 0.910 (original script: 0.847) | 13.1 M edges (22 %) | 20.5 M edges (35 %) | 2.1 M edges/s |
 
-  `experiment.tuning_fraction` holds out graphs (benign and attack) to choose such options, `M` and `k` per
-  dataset; `hadapt summarize` reports the tuning AUC.
+All test graphs (575 on ALL) start together, so at the beginning of the stream every graph is still short and
+looks like every other one; attacks become separable after a few thousand edges per graph and are all detected
+(AUC >= 0.99, BACC >= 0.95) once about a third of the stream has been seen, while the attack graphs are still
+incomplete. The processing rate counts the embedding of the test edges and the scoring of the graphs whose histogram
+changed, every 10,000 edges (Intel i7-13700).
+
+Sensitivity to the parameters (ALL, split 0, static evaluation): the results are stable for a wide range of `M` and `k`.
+
+| | AUC | BACC | FPR | FNR |
+|---|---|---|---|---|
+| `M = 32` | 0.995 | 0.996 | 0.008 | 0.000 |
+| `M = 128` | 1.000 | 0.995 | 0.011 | 0.000 |
+| `M = 512` (default) | 1.000 | 0.999 | 0.003 | 0.000 |
+| `M = 2048` | 1.000 | 1.000 | 0.000 | 0.000 |
+| `k = 4` (1 edge) | 1.000 | 0.996 | 0.008 | 0.000 |
+| `k = 8` (2 edges) | 0.998 | 0.996 | 0.008 | 0.000 |
+| `k = 12` (3 edges) | 1.000 | 0.997 | 0.005 | 0.000 |
+| `k = 20` (5 edges, default) | 1.000 | 0.999 | 0.003 | 0.000 |
+| `k = 40` (10 edges) | 1.000 | 0.999 | 0.003 | 0.000 |
 
 ## Configuration
 
@@ -180,21 +186,29 @@ Experiments are described by YAML files ([`configs/`](configs)); any value can b
 | `experiment.subset` | `null` | benign activities monitored (`null` = all); attack graphs are always tested |
 | `experiment.tau` | `0.25` | fraction of the benign graphs used for training |
 | `experiment.attack_rate` | `null` | subsample the attack graphs to this share of the test set (e.g. `0.05`) |
-| `experiment.tuning_fraction` | `0` | graphs (benign and attack) held out to tune `M` and `k` (paper: `0.05`) |
+| `experiment.tuning_fraction` | `0` | graphs (benign and attack) held out to tune the settings |
 | `experiment.train_ids`, `dataset_ids` | `null` | graph lists in the format of the original script |
 | `experiment.seed` | `0` | seed of every random choice (split, hash, forest, stream) |
-| `embedding.M` | `25` | size of the histograms |
-| `embedding.k` | `20` | length of the hashed substrings, in symbols (an edge adds 4 symbols) |
-| `embedding.hash` | `polynomial` | `polynomial` (paper) or `legacy` (hash of the original script) |
-| `model.n_estimators` | `100` | trees of the Isolation Forest |
-| `model.contamination` | `0.2` | contamination of the forest (sets the `contamination` threshold) |
-| `model.validation_fraction` | `0.2` | training graphs held out from the forest (threshold / validation FPR) |
-| `model.threshold` | `contamination` | `contamination` (original) or `validation_quantile` (FPR `target_fpr` on held-out benign graphs) |
-| `model.target_fpr` | `0.05` | target false-positive rate of `validation_quantile` |
-| `model.normalize` | `none` | `none`, `l1` or `l2` normalisation of the histograms |
+| `embedding.M` | `512` | size of the histograms |
+| `embedding.k` | `20` | length of the hashed substrings, in symbols (an edge adds 4 symbols: `k = 20` is 5 edges) |
+| `embedding.window` | `sliding` | `sliding` (one substring per edge) or `tumbling` (consecutive, non-overlapping substrings) |
+| `embedding.hash` | `polynomial` | `polynomial` or `legacy` (hash of the original script) |
+| `model.n_estimators` | `200` | trees of the Isolation Forest |
+| `model.normalize` | `log` | `log` (log(1 + z), L2-normalised), `l2`, `l1` or `none` (raw counts) |
+| `model.threshold` | `cantelli` | `cantelli` (mean + `num_devs` std of out-of-fold benign scores), `contamination` (threshold of the forest) or `validation_quantile` |
+| `model.num_devs` | `3.0` | `cantelli`: number of standard deviations |
+| `model.cv_folds` | `5` | `cantelli`: folds used to score the training graphs out-of-fold |
+| `model.contamination` | `auto` | contamination of the forest (used by `threshold: contamination`) |
+| `model.validation_fraction` | `0` | training graphs held out from the forest (`validation_quantile`) |
+| `model.target_fpr` | `0.05` | `validation_quantile`: false-positive rate on the held-out graphs |
 | `model.train_on_prefixes` | `false` | also train on benign graphs after every `prefix_every` edges |
-| `stream.group_size` | `null` | graphs arriving together (`null` = all test graphs at once, as in the paper) |
+| `stream.enabled` | `true` | replay the stream; `false` only evaluates the complete test graphs (static evaluation, faster) |
+| `stream.group_size` | `null` | graphs arriving together (`null` = all test graphs at once) |
 | `stream.snapshot_every` | `10000` | edges between two evaluation snapshots |
+
+`configs/streamspot_original.yaml` holds the settings of the original script (tumbling windows, `M = 25`, raw
+counts, 100 trees, threshold of the forest with `contamination = 0.2`). A configuration can inherit from another
+one with `extends: other.yaml`.
 
 ## Outputs of a run
 
@@ -206,10 +220,10 @@ Experiments are described by YAML files ([`configs/`](configs)); any value can b
 | `metrics.csv` | TP/FP/TN/FN, FPR, FNR, precision, recall, F1, BACC, AP, AUC every `snapshot_every` edges |
 | `final_scores.csv` | anomaly score and decision of every test graph at the end of the stream |
 | `summary.json` | static results (end of the stream), averages over the stream, tuning results, timings |
-| `metrics.png` | AUC, BACC and AP along the stream (Figure 5) |
+| `metrics.png` | AUC, BACC and AP along the stream |
 | `log.txt` | log of the run |
 
-`hadapt summarize runs/*` prints a Markdown table of several runs.
+`hadapt summarize runs/*` prints a Markdown table of several runs (`--aggregate`: mean ± std over seeds).
 
 ## Using HADAPT on a live stream
 
@@ -221,7 +235,7 @@ provided:
 import pickle
 from hadapt.embedding import OnlineEmbedder
 
-saved = pickle.load(open("runs/streamspot_ALL_M25_k20_seed0/model.pkl", "rb"))
+saved = pickle.load(open("runs/streamspot_ALL_M512_k20_seed0/model.pkl", "rb"))
 detector, embedder = saved["detector"], OnlineEmbedder(saved["hasher"])
 
 for gid, src, src_type, dst, dst_type, e_type in stream:          # your edge source
@@ -230,8 +244,8 @@ for gid, src, src_type, dst, dst_type, e_type in stream:          # your edge so
         print("APT alert on graph", gid)
 ```
 
-`OnlineEmbedder` processes about 1 M edges/s in pure Python; the histogram of a graph only changes every
-`ceil(k / 4)` edges, so the detector only needs to be called then.
+`OnlineEmbedder` keeps, for each graph, its last `k / 4` edges and its histogram, and updates the histogram in
+`O(k)` per edge.
 
 ## Repository layout
 
@@ -247,36 +261,50 @@ hadapt/
   pipeline.py     end-to-end experiment
   synthetic.py    synthetic graph-stream generator
 configs/          StreamSpot and synthetic configurations
-scripts/          reproduce_paper.sh
+scripts/          reproduce.sh (every experiment of this README)
 tests/            pytest suite
 data/             datasets (not versioned)
 ```
 
-## Changes with respect to the original script
+## Changes with respect to the article and the original script
 
-The method is unchanged; `HADAPT.py` (still available in the git history) was rewritten into a package to make it
-reproducible, fast enough for the full dataset, and to evaluate it like in the paper.
+This implementation keeps the principle of HADAPT (edge encoding with structural/temporal codes, hashing of
+`k`-symbol substrings into a constant-size histogram, Isolation Forest trained on benign graphs) and changes the
+following points, which were chosen on development splits (see the protocol above):
 
-* **Same embedding.** With `embedding.hash: legacy` the histograms are identical, bit for bit, to those of the
-  original script (`tests/test_embedding.py` runs the original code); the default `polynomial` hash is the one
-  described in the paper. The vectorised embedding is also checked against the edge-by-edge `OnlineEmbedder`.
+* **Sliding substrings.** A substring is hashed for every edge (the last `k / 4` edges) instead of cutting the string
+  into consecutive, non-overlapping substrings: the histogram no longer depends on where the cuts fall, and it gets
+  one count per edge. The cost per edge (`O(k)`) and the memory per graph (`O(M + k)`) are unchanged.
+* **Larger histograms**: `M = 512` instead of 25, i.e. fewer collisions between substrings.
+* **Damped, normalised histograms**: `log(1 + z_G)` normalised to unit length, i.e. graphs are compared with the cosine
+  similarity of their damped histograms; with raw counts the size of a graph dominates its histogram.
+* **Calibrated threshold**: mean + 3 standard deviations of the out-of-fold scores of the benign training graphs,
+  instead of the threshold implied by `contamination = 0.2` (which, by construction, flags about 20 % of benign
+  graphs).
+* **200 trees** instead of 100, trained on all the training graphs.
+
+The settings of the original script remain available (`configs/streamspot_original.yaml`). The rest of the
+original `HADAPT.py` (still in the git history) was rewritten into a package:
+
+* **Same embedding.** With `window: tumbling` and `hash: legacy`, the histograms are identical, bit for bit, to those
+  of the original script (`tests/test_embedding.py` runs the original code). The vectorised embedding is checked
+  against the edge-by-edge `OnlineEmbedder`.
 * **Same streaming protocol.** All test graphs evolve together; the next edge comes from a graph drawn uniformly
   among the graphs that still have edges. The stream is simulated exactly, but without a Python loop per edge.
-* **Reproducibility.** The original script used unseeded `random.choice` and an unseeded Isolation Forest; every random
-  choice is now derived from `experiment.seed`, and identical runs give identical files (tested).
-* **Decision threshold.** The original threshold search had an indentation error (only the last candidate was
-  evaluated) and used validation graphs that were all benign, so the threshold was always 0, i.e. the threshold
-  implied by `contamination = 0.2`. This behaviour is kept as `model.threshold: contamination` and an explicit
-  alternative (`validation_quantile`) is provided.
+* **Reproducibility.** The original script used unseeded `random.choice` and an unseeded Isolation Forest; every
+  random choice is now derived from `experiment.seed`, and identical runs give identical files (tested).
+* **Decision threshold of the original script.** Its threshold search had an indentation error (only the last
+  candidate was evaluated) and used validation graphs that were all benign, so the threshold was always the one
+  implied by `contamination = 0.2`; this is `threshold: contamination` here.
 * **Scale.** The original script converted every edge into a Python dictionary and looked up the position of the
-  graph in a list at every edge, which does not scale to the 92.5 M edges of StreamSpot. The stream is now parsed with
-  PyArrow (~14 s) and a full experiment takes ~30 s.
-* **Evaluation.** Metrics are computed on the graphs that have started to arrive (the original also scored graphs that
-  had not received any edge), the end-of-stream (static) evaluation is reported explicitly, F1 and precision were
-  added, and the results CSV no longer has 3 column names for 5 columns.
-* **Data splits.** Training / tuning / test graphs are drawn from the dataset description (25 % of the benign graphs
-  for training, an optional 5 % tuning set, optional attack subsampling) instead of two hand-made id files, which
-  are still accepted.
+  graph in a list at every edge, which does not scale to the 92.5 M edges of StreamSpot. The stream is now parsed
+  with PyArrow in ~14 s (~4 s from the cache).
+* **Evaluation.** Metrics are computed on the graphs that have started to arrive (the original also scored graphs
+  that had not received any edge), the end-of-stream (static) evaluation is reported explicitly, F1 and precision
+  were added, and the results CSV no longer has 3 column names for 5 columns.
+* **Data splits.** Training / tuning / test graphs are drawn from the dataset description (25 % of the benign
+  graphs for training, optional tuning set and attack subsampling) instead of two hand-made id files, which are
+  still accepted.
 
 ## Citation
 
