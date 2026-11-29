@@ -16,9 +16,10 @@ experiment:
   tau: 0.5
   seed: 0
 
-embedding:
-  M: 25
-  k: 20
-
 stream:
   snapshot_every: 1000
+
+model:
+  # The synthetic attacks reuse 70 % of a benign activity: a lower threshold
+  # (mean + 1.5 std of the out-of-fold benign scores) suits them better.
+  num_devs: 1.5

@@ -9,7 +9,7 @@ Artefacts written to the run directory:
     metrics.csv        metrics at every snapshot of the stream
     final_scores.csv   per-graph anomaly score and decision at the end of the stream
     summary.json       static results (end of stream), stream averages, tuning results, timings
-    metrics.png        AUC / BACC / AP along the stream (Figure 5)
+    metrics.png        AUC / BACC / AP along the stream
     log.txt            log of the run
 """
 
@@ -30,7 +30,7 @@ import yaml
 from . import __version__
 from .config import Dataset, project_root
 from .data import load_edges
-from .embedding import Hasher, graph_buckets, histogram, label_code
+from .embedding import Hasher, graph_buckets, histogram, label_code, prefix_histograms
 from .evaluation import binary_metrics, mean_metrics, write_csv
 from .model import fit_detector
 from .splits import make_split
@@ -47,17 +47,6 @@ def default_run_name(cfg: Dict[str, Any]) -> str:
         parts.append(str(exp["subset"]))
     parts += [f"M{emb['M']}", f"k{emb['k']}", f"seed{exp['seed']}"]
     return "_".join(parts)
-
-
-def prefix_histograms(buckets: np.ndarray, n_edges: int, edges_per_chunk: int, every: int, M: int) -> np.ndarray:
-    """Histograms of a graph after every `every` edges (excluding the complete graph)."""
-    points = np.arange(every, n_edges, every)
-    if points.size == 0:
-        return np.zeros((0, M))
-    cum = np.zeros((buckets.size + 1, M))
-    if buckets.size:
-        cum[1:] = np.cumsum(np.eye(M)[buckets], axis=0)
-    return cum[points // edges_per_chunk]
 
 
 def _git_commit() -> Optional[str]:
@@ -112,26 +101,28 @@ def run_experiment(cfg: Dict[str, Any], run_dir: Path, echo: bool = True, cache_
 
     # 2. embedding (hash every buffer of every graph) ------------------------------
     t = time.perf_counter()
-    hasher = Hasher(k, M, emb["hash"], seed=int(np.random.default_rng([seed, RNG_HASH]).integers(2**31)))
+    hasher = Hasher(k, M, emb["hash"], seed=int(np.random.default_rng([seed, RNG_HASH]).integers(2**31)),
+                    window=emb["window"])
     type_codes = np.array([label_code(lbl) for lbl in es.labels], dtype=np.uint64)
     buckets = {g: graph_buckets(es.graph(g), type_codes, hasher) for g in train + tuning + test}
     timings["embed"] = time.perf_counter() - t
-    c = hasher.edges_per_chunk
     n_test_edges = int(sum(es.num_edges(g) for g in test))
     n_all_edges = int(sum(es.num_edges(g) for g in buckets))
-    say(f"[embed] M={M} k={k} hash={emb['hash']}: {n_all_edges} edges hashed in {timings['embed']:.1f} s "
+    say(f"[embed] M={M} k={k} window={emb['window']} hash={emb['hash']}: {n_all_edges} edges hashed in {timings['embed']:.1f} s "
         f"({n_all_edges / max(timings['embed'], 1e-9):,.0f} edges/s)")
 
     # 3. Isolation Forest on benign training graphs -------------------------------
     t = time.perf_counter()
-    X_train = np.vstack([histogram(buckets[g], M) for g in train])
+    X_train = np.vstack([histogram(buckets[g], hasher) for g in train])
     prefixes = None
     if mod.get("train_on_prefixes"):
-        prefixes = [prefix_histograms(buckets[g], es.num_edges(g), c, int(mod["prefix_every"]), M) for g in train]
+        every = int(mod["prefix_every"])
+        prefixes = [prefix_histograms(buckets[g], hasher, np.arange(every, es.num_edges(g), every)) for g in train]
     det = fit_detector(
         X_train, prefixes, n_estimators=int(mod["n_estimators"]), max_samples=mod["max_samples"],
-        contamination=mod["contamination"], validation_fraction=float(mod["validation_fraction"]),
-        threshold=mod["threshold"], target_fpr=float(mod["target_fpr"]), normalize_kind=mod["normalize"],
+        contamination=mod["contamination"], threshold=mod["threshold"], num_devs=float(mod["num_devs"]),
+        cv_folds=int(mod["cv_folds"]), validation_fraction=float(mod["validation_fraction"]),
+        target_fpr=float(mod["target_fpr"]), normalize_kind=mod["normalize"],
         seed=int(np.random.default_rng([seed, RNG_MODEL]).integers(2**31)),
     )  # fmt: skip
     timings["fit"] = time.perf_counter() - t
@@ -139,50 +130,58 @@ def run_experiment(cfg: Dict[str, Any], run_dir: Path, echo: bool = True, cache_
         pickle.dump({"detector": det, "hasher": hasher, "config": {k_: v for k_, v in cfg.items()
                                                                     if not k_.startswith("_")}}, fh)
     say(f"[model] Isolation Forest on {det.info['n_fit_vectors']} vectors of {det.info['n_fit_graphs']} graphs, "
-        f"threshold={det.threshold:.4f} ({mod['threshold']}), validation FPR={det.info.get('validation_fpr', 'n/a')}")
+        f"normalize={mod['normalize']}, threshold={det.threshold:.4f} ({mod['threshold']})")
 
     summary: Dict[str, Any] = {"run": run_dir.name}
 
     # 4. tuning graphs (static) -------------------------------------------------------
     if tuning:
-        X = np.vstack([histogram(buckets[g], M) for g in tuning])
+        X = np.vstack([histogram(buckets[g], hasher) for g in tuning])
         y = np.array([dataset.is_attack(g) for g in tuning])
         sc = det.score(X)
         summary["tuning"] = binary_metrics(y, sc >= det.threshold, sc)
         say(f"[tuning] {len(tuning)} graphs: AUC={summary['tuning']['auc']:.4f}")
 
-    # 5. streaming detection on the test graphs -------------------------------------
+    # 5. detection on the test graphs ------------------------------------------------
     t = time.perf_counter()
     lengths = [es.num_edges(g) for g in test]
-    layout = simulate(lengths, stream.get("group_size"), int(stream["snapshot_every"]),
-                      np.random.default_rng([seed, RNG_STREAM]))
     y = np.array([dataset.is_attack(g) for g in test])
-    test_buckets = [buckets[g] for g in test]
-    n = len(test)
-    cur = np.full(n, np.nan)
-    last_chunks = np.full(n, -1, dtype=np.int64)
     rows: List[Dict[str, Any]] = []
     t_score = 0.0
-    for s0, X in snapshot_vectors(test_buckets, c, layout.seen, M):
-        Bs = X.shape[0]
-        chunks = layout.seen[s0:s0 + Bs] // c
-        prev = np.vstack([last_chunks[None, :], chunks[:-1]])
-        changed = chunks != prev  # only histograms that changed are re-scored
+    group_starts: List[int] = []
+    if stream.get("enabled", True):  # replay the stream, evaluate every `snapshot_every` edges
+        layout = simulate(lengths, stream.get("group_size"), int(stream["snapshot_every"]),
+                          np.random.default_rng([seed, RNG_STREAM]))
+        group_starts = layout.group_starts
+        test_buckets = [buckets[g] for g in test]
+        n = len(test)
+        cur = np.full(n, np.nan)
+        last_chunks = np.full(n, -1, dtype=np.int64)
+        for s0, X in snapshot_vectors(test_buckets, hasher.windows_after, layout.seen, M):
+            Bs = X.shape[0]
+            chunks = hasher.windows_after(layout.seen[s0:s0 + Bs])
+            prev = np.vstack([last_chunks[None, :], chunks[:-1]])
+            changed = chunks != prev  # only histograms that changed are re-scored
+            ts = time.perf_counter()
+            new_scores = det.score(X[changed])
+            t_score += time.perf_counter() - ts
+            filled = np.full((Bs, n), np.nan)
+            filled[changed] = new_scores
+            idx = np.maximum.accumulate(np.where(changed, np.arange(Bs)[:, None], -1), axis=0)
+            block_scores = np.where(idx >= 0, filled[np.maximum(idx, 0), np.arange(n)[None, :]], cur[None, :])
+            for s in range(Bs):
+                mask = layout.seen[s0 + s] > 0
+                sc = block_scores[s, mask]
+                row = {"edges": int(layout.edges[s0 + s])}
+                row.update(binary_metrics(y[mask], sc >= det.threshold, sc))
+                rows.append(row)
+            cur, last_chunks = block_scores[-1], chunks[-1]
+    else:  # static evaluation only: complete test graphs
         ts = time.perf_counter()
-        new_scores = det.score(X[changed])
-        t_score += time.perf_counter() - ts
-        filled = np.full((Bs, n), np.nan)
-        filled[changed] = new_scores
-        idx = np.maximum.accumulate(np.where(changed, np.arange(Bs)[:, None], -1), axis=0)
-        block_scores = np.where(idx >= 0, filled[np.maximum(idx, 0), np.arange(n)[None, :]], cur[None, :])
-        for s in range(Bs):
-            mask = layout.seen[s0 + s] > 0
-            sc = block_scores[s, mask]
-            row = {"edges": int(layout.edges[s0 + s])}
-            row.update(binary_metrics(y[mask], sc >= det.threshold, sc))
-            rows.append(row)
-        cur, last_chunks = block_scores[-1], chunks[-1]
-    timings["stream"] = time.perf_counter() - t
+        cur = det.score(np.vstack([histogram(buckets[g], hasher) for g in test]))
+        t_score = time.perf_counter() - ts
+        rows.append({"edges": n_test_edges, **binary_metrics(y, cur >= det.threshold, cur)})
+    timings["detect"] = time.perf_counter() - t
     write_csv(rows, run_dir / "metrics.csv")
 
     final = rows[-1]
@@ -199,12 +198,12 @@ def run_experiment(cfg: Dict[str, Any], run_dir: Path, echo: bool = True, cache_
         "mean_over_stream": mean_metrics(rows),
         "num_test_edges": n_test_edges,
         "num_snapshots": len(rows),
-        "group_start_edges": layout.group_starts,
+        "group_start_edges": group_starts,
         "edges_per_second": n_test_edges / max(timings["embed"] * n_test_edges / max(n_all_edges, 1) + t_score, 1e-9),
         "model": det.info,
         "experiment": {
             "dataset": cfg.get("name"), "subset": exp.get("subset"), "tau": exp["tau"], "M": M, "k": k,
-            "hash": emb["hash"], "seed": seed, "group_size": stream.get("group_size"),
+            "window": emb["window"], "hash": emb["hash"], "seed": seed, "group_size": stream.get("group_size"),
             "train_on_prefixes": bool(mod.get("train_on_prefixes")), "normalize": mod["normalize"],
             "threshold": mod["threshold"],
         },
@@ -215,17 +214,17 @@ def run_experiment(cfg: Dict[str, Any], run_dir: Path, echo: bool = True, cache_
     with open(run_dir / "summary.json", "w") as fh:
         json.dump(summary, fh, indent=2)
 
-    if cfg.get("evaluation", {}).get("plot", True):
+    if cfg.get("evaluation", {}).get("plot", True) and len(rows) > 1:
         from .plotting import plot_metrics
 
         e = summary["experiment"]
         plot_metrics(rows, run_dir / "metrics.png",
-                     f"HADAPT - {e['dataset']} {e['subset'] or ''} (M={M}, k={k})", layout.group_starts)
+                     f"HADAPT - {e['dataset']} {e['subset'] or ''} (M={M}, k={k})", group_starts)
     say("[result] end of stream: " + "  ".join(f"{m.upper()}={final[m]:.3f}" for m in
                                                 ("auc", "bacc", "precision", "f1", "fpr", "fnr", "ap"))
         + f" | mean AUC over the stream {summary['mean_over_stream']['auc']:.3f}")
     say(f"[time] total {timings['total']:.1f} s (load {timings['load']:.1f}, embed {timings['embed']:.1f}, "
-        f"fit {timings['fit']:.1f}, stream {timings['stream']:.1f}); "
+        f"fit {timings['fit']:.1f}, detect {timings['detect']:.1f}); "
         f"{summary['edges_per_second']:,.0f} test edges/s (embedding + scoring)")
     log.close()
     return summary

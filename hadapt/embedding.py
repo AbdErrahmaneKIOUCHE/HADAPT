@@ -1,4 +1,4 @@
-"""Incremental, compact embedding of streaming graphs (paper, Section 3.1).
+"""Incremental, compact embedding of streaming graphs.
 
 Every edge e = (u, v) of a graph G is written as four symbols
 
@@ -8,27 +8,33 @@ where the structural/temporal code compares e with the previous edge of G:
     "0"  same source and same destination (the edge is repeated),
     "1"  one endpoint changed (we stay in the same star),
     "2"  both endpoints changed (we move to another star).
-The first edge of a graph gets "0". The symbols of consecutive edges are
-appended to a buffer; as soon as the buffer holds at least k symbols it is
-hashed into one of M buckets, the bucket counter of the histogram z_G is
-incremented and the buffer is emptied (Algorithm 1). Each edge therefore costs
-O(k) and a graph needs O(M + k) memory.
+The first edge of a graph gets "0". The graph is thus a string, and its
+substrings of k symbols (the last c = ceil(k / 4) edges) are hashed into one
+of M buckets of the histogram z_G:
+
+  * window = "sliding" (default): every edge completes a window made of the last
+    c edges, which is hashed (k-shingles, as in text mining). The histogram
+    does not depend on how the string is cut, and grows by one per edge;
+  * window = "tumbling" (original algorithm): the string is cut into
+    consecutive, non-overlapping windows of c edges.
+
+Each edge costs O(k) and a graph needs O(M + k) memory.
 
 Two hash functions are available:
-  * "polynomial" (paper): h(s) = sum_i c_i a^(n-i) mod p, with a drawn at random
-    from the seed, p = 2^31 - 1, bucket = h(s) mod M;
+  * "polynomial": h(s) = sum_i c_i a^(n-i) mod p, with a drawn at random from
+    the seed, p = 2^31 - 1, bucket = h(s) mod M;
   * "legacy" (original HADAPT.py): the first k characters are read as a
     little-endian integer x and bucket = ((A x + B) mod p) mod M.
 
-Symbols are compared and hashed as atomic labels (character code for one-letter
-labels, as in StreamSpot). Because an edge always adds four symbols, a buffer
-is hashed every ceil(k / 4) edges, which lets us embed whole graphs (or any of
-their prefixes) with vectorised NumPy code; `OnlineEmbedder` is the equivalent
-edge-by-edge implementation.
+Symbols are hashed as atomic labels (character code for one-letter labels, as
+in StreamSpot). Because an edge always adds four symbols, whole graphs (or any
+of their prefixes) are embedded with vectorised NumPy code; `OnlineEmbedder` is
+the equivalent edge-by-edge implementation.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Dict, Hashable, List, Optional, Sequence
 
 import numpy as np
@@ -46,18 +52,26 @@ def label_code(label: str) -> int:
 
 
 class Hasher:
-    """Hashes buffers of symbols into M buckets."""
+    """Cuts the symbol string of a graph into windows and hashes them into M buckets."""
 
-    def __init__(self, k: int, M: int, kind: str = "polynomial", seed: int = 0):
+    def __init__(self, k: int, M: int, kind: str = "polynomial", seed: int = 0, window: str = "sliding"):
         if kind not in ("polynomial", "legacy"):
             raise ValueError(f"unknown hash {kind!r}")
-        self.k, self.M, self.kind = int(k), int(M), kind
-        self.edges_per_chunk = -(-self.k // SYMBOLS_PER_EDGE)  # ceil(k / 4)
+        if window not in ("sliding", "tumbling"):
+            raise ValueError(f"unknown window {window!r}")
+        self.k, self.M, self.kind, self.window = int(k), int(M), kind, window
+        self.edges_per_window = -(-self.k // SYMBOLS_PER_EDGE)  # c = ceil(k / 4)
         self.a = int(np.random.default_rng(seed).integers(1, P)) if kind == "polynomial" else None
 
+    def windows_after(self, n_edges):
+        """Number of complete windows after the first `n_edges` edges of a graph."""
+        c = self.edges_per_window
+        if self.window == "tumbling":
+            return np.asarray(n_edges) // c
+        return np.maximum(np.asarray(n_edges) - c + 1, 0)
+
     def hash_rows(self, sym: np.ndarray) -> np.ndarray:
-        """Hash values (in [0, p)) of each row of a (n, 4 * edges_per_chunk) symbol matrix."""
-        sym = sym.astype(np.uint64, copy=False)
+        """Hash values (in [0, p)) of each row of a (n, 4c) symbol matrix."""
         h = np.zeros(sym.shape[0], dtype=np.uint64)
         if self.kind == "polynomial":  # Horner: h = h * a + c (mod p)
             a = np.uint64(self.a)
@@ -93,39 +107,58 @@ def edge_codes(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
 
 
 def graph_buckets(graph: Dict[str, np.ndarray], type_codes: np.ndarray, hasher: Hasher) -> np.ndarray:
-    """Bucket of every complete buffer of a graph, in order: buffer j is hashed
-    when the graph receives its ((j + 1) * edges_per_chunk)-th edge."""
-    c = hasher.edges_per_chunk
-    n_chunks = graph["src"].size // c
-    if n_chunks == 0:
-        return np.zeros(0, dtype=np.int64)
-    n = n_chunks * c
+    """Bucket of every window of a graph, in the order in which the windows are
+    completed (window j is complete once the graph has received the number of
+    edges given by `hasher.windows_after`)."""
+    c = hasher.edges_per_window
+    n = graph["src"].size
+    n_windows = int(hasher.windows_after(n))
+    if n_windows == 0:
+        return np.zeros(0, dtype=np.int32)
+    if hasher.window == "tumbling":
+        n = n_windows * c
     sym = np.empty((n, SYMBOLS_PER_EDGE), dtype=np.uint64)
     sym[:, 0] = CODE_SYMBOLS[edge_codes(graph["src"][:n], graph["dst"][:n])]
     sym[:, 1] = type_codes[graph["src_type"][:n]]
     sym[:, 2] = type_codes[graph["dst_type"][:n]]
     sym[:, 3] = type_codes[graph["e_type"][:n]]
-    return (hasher.hash_rows(sym.reshape(n_chunks, SYMBOLS_PER_EDGE * c)) % np.uint64(hasher.M)).astype(np.int64)
+    width = SYMBOLS_PER_EDGE * c
+    if hasher.window == "tumbling":
+        rows = sym.reshape(n_windows, width)
+    else:
+        rows = np.lib.stride_tricks.sliding_window_view(sym.reshape(-1), width)[::SYMBOLS_PER_EDGE]
+    return (hasher.hash_rows(rows) % np.uint64(hasher.M)).astype(np.int32)
 
 
-def histogram(buckets: np.ndarray, M: int, n_edges: Optional[int] = None, edges_per_chunk: int = 1) -> np.ndarray:
+def histogram(buckets: np.ndarray, hasher: Hasher, n_edges: Optional[int] = None) -> np.ndarray:
     """z_G after the first `n_edges` edges of the graph (all edges if None)."""
     if n_edges is not None:
-        buckets = buckets[: n_edges // edges_per_chunk]
-    return np.bincount(buckets, minlength=M).astype(np.float64)
+        buckets = buckets[: int(hasher.windows_after(n_edges))]
+    return np.bincount(buckets, minlength=hasher.M).astype(np.float64)
+
+
+def prefix_histograms(buckets: np.ndarray, hasher: Hasher, n_edges: Sequence[int]) -> np.ndarray:
+    """Histograms of a graph after each number of edges of `n_edges` (increasing)."""
+    M = hasher.M
+    w = np.asarray(hasher.windows_after(np.asarray(n_edges)), dtype=np.int64)
+    if w.size == 0:
+        return np.zeros((0, M))
+    b = buckets[: int(w[-1])]
+    at = np.searchsorted(w, np.arange(b.size), side="right")
+    return np.bincount(at * M + b, minlength=w.size * M).reshape(w.size, M).cumsum(axis=0).astype(np.float64)
 
 
 class OnlineEmbedder:
     """Edge-by-edge version of the embedding, for deployment on a live stream.
 
-    >>> emb = OnlineEmbedder(Hasher(k=20, M=25))
+    >>> emb = OnlineEmbedder(Hasher(k=20, M=512))
     >>> z = emb.add_edge("g1", 1, "a", 2, "b", "c")   # returns the current z_G
     """
 
     def __init__(self, hasher: Hasher):
         self.hasher = hasher
         self._codes: Dict[str, int] = {}
-        self._state: Dict[Hashable, list] = {}  # gid -> [prev src, prev dst, buffer, z_G]
+        self._state: Dict[Hashable, list] = {}  # gid -> [prev src, prev dst, window, z_G]
 
     def _code(self, label: str) -> int:
         c = self._codes.get(label)
@@ -134,18 +167,26 @@ class OnlineEmbedder:
         return c
 
     def add_edge(self, gid: Hashable, src, src_type: str, dst, dst_type: str, e_type: str) -> np.ndarray:
+        h = self.hasher
         st = self._state.get(gid)
         if st is None:
-            st = self._state[gid] = [src, dst, [], np.zeros(self.hasher.M)]
+            win = deque(maxlen=h.edges_per_window) if h.window == "sliding" else []
+            st = self._state[gid] = [src, dst, win, np.zeros(h.M)]
             code = 0
         else:
             code = int(src != st[0]) + int(dst != st[1])
             st[0], st[1] = src, dst
-        buf: List[int] = st[2]
-        buf += [int(CODE_SYMBOLS[code]), self._code(src_type), self._code(dst_type), self._code(e_type)]
-        if len(buf) >= self.hasher.k:
-            st[3][self.hasher.bucket(buf)] += 1
-            buf.clear()
+        edge = (int(CODE_SYMBOLS[code]), self._code(src_type), self._code(dst_type), self._code(e_type))
+        win = st[2]
+        if h.window == "sliding":
+            win.append(edge)
+            if len(win) == h.edges_per_window:
+                st[3][h.bucket([s for e in win for s in e])] += 1
+        else:
+            win.extend(edge)
+            if len(win) >= h.k:
+                st[3][h.bucket(win)] += 1
+                win.clear()
         return st[3]
 
     def vector(self, gid: Hashable) -> np.ndarray:

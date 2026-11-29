@@ -1,6 +1,5 @@
 import numpy as np
 
-from hadapt.embedding import histogram
 from hadapt.stream import simulate, snapshot_vectors
 
 
@@ -46,7 +45,7 @@ def test_snapshot_vectors_match_direct_histograms():
     lengths = [40, 7, 25, 2]
     buckets = [rng.integers(M, size=n // c) for n in lengths]
     lay = simulate(lengths, None, 4, rng)
-    got = np.concatenate([X for _, X in snapshot_vectors(buckets, c, lay.seen, M, block=5)])
+    got = np.concatenate([X for _, X in snapshot_vectors(buckets, lambda n: n // c, lay.seen, M, block=5)])
     for s in range(lay.seen.shape[0]):
         for g in range(len(lengths)):
-            np.testing.assert_array_equal(got[s, g], histogram(buckets[g], M, lay.seen[s, g], c))
+            np.testing.assert_array_equal(got[s, g], np.bincount(buckets[g][: lay.seen[s, g] // c], minlength=M))

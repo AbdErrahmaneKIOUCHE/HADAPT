@@ -1,4 +1,4 @@
-"""Metrics (paper, Section 4): attacks are the positive class.
+"""Metrics: attacks are the positive class.
 
 FPR, FNR, precision (PR), recall, F1, balanced accuracy (BACC), average
 precision (AP) and area under the ROC curve (AUC), computed on the test graphs

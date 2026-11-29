@@ -1,4 +1,4 @@
-"""Detection performance along the stream (Figure 5 of the paper)."""
+"""Detection performance along the stream."""
 
 from __future__ import annotations
 

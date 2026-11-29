@@ -40,22 +40,42 @@ def _fmt(x) -> str:
     return f"{x:.3f}" if isinstance(x, float) else str(x)
 
 
+METRIC_KEYS = [("AUC", "auc"), ("BACC", "bacc"), ("PR", "precision"), ("F1", "f1"), ("FPR", "fpr"), ("FNR", "fnr"),
+               ("AP", "ap")]
+
+
 def cmd_summarize(args) -> int:
-    """Markdown table of the static (end of stream) results of several runs."""
-    header = ["run", "subset", "M", "k", "seed", "AUC", "BACC", "PR", "F1", "FPR", "FNR", "AP", "mean AUC",
-              "tuning AUC", "edges/s"]
-    rows = []
+    """Markdown table of the static (end of stream) results of several runs; with
+    --aggregate, runs that only differ by their seed are averaged (mean +/- std)."""
+    runs = []
     for run in args.runs:
         p = Path(run) / "summary.json"
-        if not p.exists():
-            continue
-        with open(p) as fh:
-            s = json.load(fh)
-        e, f = s["experiment"], s["static"]
-        rows.append([s["run"], e.get("subset") or "-", e["M"], e["k"], e["seed"]]
-                    + [f.get(m) for m in ("auc", "bacc", "precision", "f1", "fpr", "fnr", "ap")]
-                    + [s["mean_over_stream"]["auc"], s.get("tuning", {}).get("auc"),
-                       int(round(s["edges_per_second"]))])
+        if p.exists():
+            with open(p) as fh:
+                runs.append(json.load(fh))
+    metrics = [(name, lambda s, k=key: s["static"][k]) for name, key in METRIC_KEYS]
+    metrics.append(("mean AUC along the stream", lambda s: s["mean_over_stream"]["auc"]))
+    if not args.aggregate:
+        header = ["run", "subset", "M", "k", "seed"] + [m for m, _ in metrics] + ["tuning AUC", "edges/s"]
+        rows = [[s["run"], s["experiment"].get("subset") or "-", s["experiment"]["M"], s["experiment"]["k"],
+                 s["experiment"]["seed"]] + [f(s) for _, f in metrics]
+                + [s.get("tuning", {}).get("auc"), int(round(s["edges_per_second"]))] for s in runs]
+    else:
+        groups = {}
+        for s in runs:
+            e = s["experiment"]
+            key = (e["dataset"], e.get("subset") or "-", e["M"], e["k"], e.get("window", "-"), e["normalize"],
+                   e["threshold"], e.get("train_on_prefixes", False))
+            groups.setdefault(key, []).append(s)
+        header = ["configuration", "subset", "runs"] + [m for m, _ in metrics]
+        rows = []
+        for key, ss in groups.items():
+            cells = []
+            for _, f in metrics:
+                v = np.array([f(s) for s in ss], dtype=float)
+                v = v[~np.isnan(v)]
+                cells.append(f"{v.mean():.3f} ± {v.std():.3f}" if v.size else "-")
+            rows.append([key[0], key[1], len(ss)] + cells)
     print("| " + " | ".join(header) + " |")
     print("|" + "|".join("---" for _ in header) + "|")
     for r in rows:
@@ -134,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("summarize", help="Markdown table of the results of several runs")
     sp.add_argument("runs", nargs="+")
+    sp.add_argument("--aggregate", action="store_true", help="average runs that only differ by their seed")
     sp.add_argument("--json")
     sp.set_defaults(func=cmd_summarize)
 

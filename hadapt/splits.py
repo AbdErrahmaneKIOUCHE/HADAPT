@@ -1,4 +1,4 @@
-"""Training / tuning / test graphs (paper, Section 4)."""
+"""Training / tuning / test graphs."""
 
 from __future__ import annotations
 

@@ -15,7 +15,7 @@ i.i.d. uniform over a fixed set of graphs, so they are drawn in blocks.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -70,23 +70,24 @@ def simulate(lengths: Sequence[int], group_size: Optional[int], snapshot_every: 
     return StreamLayout(np.asarray(snap_edges, dtype=np.int64), np.vstack(snaps), group_starts, order)
 
 
-def snapshot_vectors(buckets: Sequence[np.ndarray], edges_per_chunk: int, seen: np.ndarray, M: int,
-                     block: int = 256) -> Iterator[Tuple[int, np.ndarray]]:
+def snapshot_vectors(buckets: Sequence[np.ndarray], windows_after: Callable[[np.ndarray], np.ndarray],
+                     seen: np.ndarray, M: int, block: int = 256) -> Iterator[Tuple[int, np.ndarray]]:
     """Yields (first snapshot index, X) where X[s, g] is the histogram z_G of
-    graph g at snapshot first + s, for blocks of snapshots."""
+    graph g at snapshot first + s, for blocks of snapshots. `windows_after(n)`
+    gives the number of complete windows of a graph after n edges."""
     S, n = seen.shape
     base = np.zeros((n, M), dtype=np.float64)
-    done = np.zeros(n, dtype=np.int64)  # chunks already accumulated in `base`
+    done = np.zeros(n, dtype=np.int64)  # windows already accumulated in `base`
     for s0 in range(0, S, block):
         s1 = min(S, s0 + block)
-        chunks = seen[s0:s1] // edges_per_chunk
+        chunks = np.asarray(windows_after(seen[s0:s1]), dtype=np.int64)
         out = np.empty((s1 - s0, n, M), dtype=np.float64)
         for g in range(n):
             mg = chunks[:, g]
             lo, hi = done[g], int(mg[-1])
             if hi > lo:
                 b = buckets[g][lo:hi]
-                # snapshot (in the block) at which each new chunk becomes visible
+                # snapshot (in the block) at which each new window becomes visible
                 at = np.searchsorted(mg, np.arange(lo, hi), side="right")
                 inc = np.bincount(at * M + b, minlength=(s1 - s0) * M).reshape(s1 - s0, M).cumsum(axis=0)
                 out[:, g, :] = base[g] + inc

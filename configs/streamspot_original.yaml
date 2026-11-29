@@ -1,0 +1,16 @@
+# Settings of the original HADAPT.py script (for comparison):
+# tumbling windows, raw counts, M = 25, 100 trees fitted on 80 % of the
+# training graphs, threshold implied by contamination = 0.2.
+extends: streamspot.yaml
+name: streamspot-original
+
+embedding:
+  M: 25
+  window: tumbling
+
+model:
+  n_estimators: 100
+  contamination: 0.2
+  normalize: none
+  threshold: contamination
+  validation_fraction: 0.2

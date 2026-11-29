@@ -19,30 +19,34 @@ DEFAULTS: Dict[str, Any] = {
     },
     "experiment": {
         "subset": None,  # benign activities monitored (None = all)
-        "tau": 0.25,  # fraction of the benign graphs used for training (paper: 25 %)
+        "tau": 0.25,  # fraction of the benign graphs used for training
         "attack_rate": None,  # if set, subsample attack graphs to this share of the test graphs
-        "tuning_fraction": 0.0,  # graphs (benign and attack) held out to tune M and k (paper: 5 %)
+        "tuning_fraction": 0.0,  # graphs (benign and attack) held out to tune the settings
         "train_ids": None,  # optional file of training gids (original HADAPT.py format)
         "dataset_ids": None,  # optional file of all gids of the dataset (original HADAPT.py format)
         "seed": 0,
     },
     "embedding": {
-        "M": 25,  # size of the histogram vector
-        "k": 20,  # length of the hashed substrings (in symbols)
-        "hash": "polynomial",  # polynomial (paper) | legacy (original HADAPT.py)
+        "M": 512,  # size of the histogram vector
+        "k": 20,  # length of the hashed substrings (in symbols, 4 per edge)
+        "window": "sliding",  # sliding (one substring per edge) | tumbling (original algorithm)
+        "hash": "polynomial",  # polynomial | legacy (original HADAPT.py)
     },
     "model": {
-        "n_estimators": 100,
+        "n_estimators": 200,
         "max_samples": "auto",
-        "contamination": 0.2,  # Isolation Forest contamination (original code)
-        "validation_fraction": 0.2,  # training graphs held out from the forest (original code)
-        "threshold": "contamination",  # contamination | validation_quantile
-        "target_fpr": 0.05,  # for threshold = validation_quantile
+        "contamination": "auto",  # Isolation Forest contamination (original script: 0.2)
+        "normalize": "log",  # log | l2 | l1 | none (original script)
+        "threshold": "cantelli",  # cantelli | contamination (original script) | validation_quantile
+        "num_devs": 3.0,  # cantelli: threshold = mean + num_devs * std of out-of-fold benign scores
+        "cv_folds": 5,  # cantelli: folds of the out-of-fold scoring
+        "validation_fraction": 0.0,  # training graphs held out from the forest (original script: 0.2)
+        "target_fpr": 0.05,  # validation_quantile: target false-positive rate
         "train_on_prefixes": False,  # also train on benign graphs at intermediate stages
         "prefix_every": 2000,  # edges between two training prefixes
-        "normalize": "none",  # none | l1 | l2
     },
     "stream": {
+        "enabled": True,  # replay the stream (False: static evaluation of the complete test graphs only)
         "group_size": None,  # None: all test graphs evolve simultaneously (original code)
         "snapshot_every": 10000,  # edges between two evaluation snapshots
     },
@@ -74,11 +78,20 @@ def apply_override(cfg: Dict[str, Any], assignment: str) -> None:
     node[keys[-1]] = yaml.safe_load(raw)
 
 
+def _read_yaml(path: Path) -> Dict[str, Any]:
+    """Reads a configuration file; `extends: other.yaml` inherits from another file."""
+    with open(path) as fh:
+        data = yaml.safe_load(fh) or {}
+    parent = data.pop("extends", None)
+    if parent:
+        data = deep_update(_read_yaml(path.parent / parent), data)
+    return data
+
+
 def load_config(path: Optional[str], overrides: Iterable[str] = ()) -> Dict[str, Any]:
     cfg = copy.deepcopy(DEFAULTS)
     if path is not None:
-        with open(path) as fh:
-            cfg = deep_update(cfg, yaml.safe_load(fh) or {})
+        cfg = deep_update(cfg, _read_yaml(Path(path)))
         cfg["_config_dir"] = str(Path(path).resolve().parent)
     for assignment in overrides:
         apply_override(cfg, assignment)
@@ -100,10 +113,12 @@ def validate(cfg: Dict[str, Any]) -> None:
         raise ValueError("embedding.M and embedding.k must be >= 1")
     if emb["hash"] not in ("polynomial", "legacy"):
         raise ValueError("embedding.hash must be 'polynomial' or 'legacy'")
-    if mod["threshold"] not in ("contamination", "validation_quantile"):
-        raise ValueError("model.threshold must be 'contamination' or 'validation_quantile'")
-    if mod["normalize"] not in ("none", "l1", "l2"):
-        raise ValueError("model.normalize must be 'none', 'l1' or 'l2'")
+    if emb["window"] not in ("sliding", "tumbling"):
+        raise ValueError("embedding.window must be 'sliding' or 'tumbling'")
+    if mod["threshold"] not in ("cantelli", "contamination", "validation_quantile"):
+        raise ValueError("model.threshold must be 'cantelli', 'contamination' or 'validation_quantile'")
+    if mod["normalize"] not in ("log", "l2", "l1", "none"):
+        raise ValueError("model.normalize must be 'log', 'l2', 'l1' or 'none'")
 
 
 # ---------------------------------------------------------------------------

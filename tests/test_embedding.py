@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from hadapt.data import load_edges
-from hadapt.embedding import Hasher, OnlineEmbedder, edge_codes, graph_buckets, histogram, label_code
+from hadapt.embedding import Hasher, OnlineEmbedder, edge_codes, graph_buckets, histogram, label_code, prefix_histograms
 
 
 # ---- the original HADAPT.py functions, verbatim --------------------------------
@@ -47,19 +47,20 @@ def test_edge_codes():
 def test_legacy_hash_reproduces_original_code(synthetic, M, k):
     path, _ = synthetic
     es = load_edges(path)
-    hasher = Hasher(k, M, "legacy")
+    hasher = Hasher(k, M, "legacy", window="tumbling")
     codes = np.array([label_code(lbl) for lbl in es.labels], dtype=np.uint64)
     for gid in es.gids[:8]:
-        ours = histogram(graph_buckets(es.graph(gid), codes, hasher), M)
+        ours = histogram(graph_buckets(es.graph(gid), codes, hasher), hasher)
         np.testing.assert_array_equal(ours, original_histogram(es.rows(gid), M, k))
 
 
+@pytest.mark.parametrize("window", ["sliding", "tumbling"])
 @pytest.mark.parametrize("kind", ["polynomial", "legacy"])
 @pytest.mark.parametrize("k", [20, 9])
-def test_online_embedder_equals_vectorised(synthetic, kind, k):
+def test_online_embedder_equals_vectorised(synthetic, kind, k, window):
     path, _ = synthetic
     es = load_edges(path)
-    hasher = Hasher(k, 25, kind, seed=11)
+    hasher = Hasher(k, 25, kind, seed=11, window=window)
     codes = np.array([label_code(lbl) for lbl in es.labels], dtype=np.uint64)
     online = OnlineEmbedder(hasher)
     # interleave the edges of a few graphs
@@ -73,7 +74,7 @@ def test_online_embedder_equals_vectorised(synthetic, kind, k):
         n = pos[g]
         if n % 37 == 0 or n == len(streams[g]):  # check prefixes too
             buckets = graph_buckets(es.graph(g), codes, hasher)
-            np.testing.assert_array_equal(online.vector(g), histogram(buckets, 25, n, hasher.edges_per_chunk))
+            np.testing.assert_array_equal(online.vector(g), histogram(buckets, hasher, n))
         if n == len(streams[g]):
             del pos[g]
 
@@ -95,3 +96,25 @@ def test_cache_returns_the_same_edges(synthetic, tmp_path):
         assert getattr(cached, k).tolist() == getattr(direct, k).tolist()
     for g in (3, 7, 61):
         assert list(cached.rows(g)) == list(direct.rows(g))
+
+
+@pytest.mark.parametrize("window", ["sliding", "tumbling"])
+def test_prefix_histograms(synthetic, window):
+    path, _ = synthetic
+    es = load_edges(path, [5])
+    hasher = Hasher(20, 64, window=window)
+    codes = np.array([label_code(lbl) for lbl in es.labels], dtype=np.uint64)
+    b = graph_buckets(es.graph(5), codes, hasher)
+    points = [1, 4, 5, 9, 100, 333, es.num_edges(5)]
+    got = prefix_histograms(b, hasher, points)
+    for row, n in zip(got, points):
+        np.testing.assert_array_equal(row, histogram(b, hasher, n))
+
+
+def test_sliding_windows_count_one_substring_per_edge(synthetic):
+    path, _ = synthetic
+    es = load_edges(path, [2])
+    n = es.num_edges(2)
+    codes = np.array([label_code(lbl) for lbl in es.labels], dtype=np.uint64)
+    assert graph_buckets(es.graph(2), codes, Hasher(20, 64)).size == n - 4  # windows of 5 edges
+    assert graph_buckets(es.graph(2), codes, Hasher(20, 64, window="tumbling")).size == n // 5

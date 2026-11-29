@@ -12,8 +12,6 @@ def write_config(tmp_path, edges, classes, *overrides):
         "name": "synthetic",
         "dataset": {"edges": str(edges), "classes": classes},
         "experiment": {"tau": 0.5, "seed": 3},
-        "embedding": {"M": 25, "k": 20},
-        "model": {"normalize": "l2"},
         "stream": {"snapshot_every": 500},
         "evaluation": {"plot": False},
     }
@@ -62,6 +60,15 @@ def test_end_to_end_is_reproducible(synthetic, tmp_path):
     assert (tmp_path / "a" / "metrics.csv").read_text() == (tmp_path / "b" / "metrics.csv").read_text()
     static = out[0]["static"]
     assert static["n_graphs"] == 50 and static["n_attack"] == 20
-    assert static["auc"] > 0.8
+    assert static["auc"] > 0.9
     with open(tmp_path / "a" / "summary.json") as fh:
         assert json.load(fh)["num_test_edges"] > 0
+
+
+def test_static_evaluation_equals_end_of_stream(synthetic, tmp_path):
+    edges, classes = synthetic
+    s_stream = run_experiment(load_config(write_config(tmp_path, edges, classes)), tmp_path / "a", echo=False)
+    s_static = run_experiment(load_config(write_config(tmp_path, edges, classes, "stream.enabled=false")),
+                              tmp_path / "b", echo=False)
+    for m in ("auc", "bacc", "fpr", "fnr", "tp", "fp"):
+        assert s_static["static"][m] == s_stream["static"][m]
