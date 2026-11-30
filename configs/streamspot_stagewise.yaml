@@ -1,0 +1,10 @@
+# HADAPT with stage-wise detection (see hadapt/stages.py): the graphs of the stream are compared with the
+# benign training graphs truncated to about the same number of edges, with one detector per stage.
+#
+#   hadapt run configs/streamspot_stagewise.yaml --subset GFC --seed 1
+extends: streamspot.yaml
+name: streamspot
+
+stagewise:
+  enabled: true
+  per_doubling: 4       # 4 stages per doubling of the number of edges (re-scored every ~19 % of growth)

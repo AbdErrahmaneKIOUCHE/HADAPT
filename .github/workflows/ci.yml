@@ -26,4 +26,6 @@ jobs:
         run: |
           hadapt synthetic --out data/synthetic.tsv
           hadapt run configs/synthetic.yaml --out runs/synthetic
-          hadapt summarize runs/synthetic
+          hadapt run configs/synthetic.yaml --set stagewise.enabled=true --out runs/synthetic_stagewise
+          hadapt summarize runs/synthetic runs/synthetic_stagewise
+          hadapt summarize --stream runs/synthetic runs/synthetic_stagewise

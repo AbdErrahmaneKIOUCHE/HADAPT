@@ -45,12 +45,21 @@ DEFAULTS: Dict[str, Any] = {
         "train_on_prefixes": False,  # also train on benign graphs at intermediate stages
         "prefix_every": 2000,  # edges between two training prefixes
     },
+    "stagewise": {
+        "enabled": False,  # one detector per stage (graph size), see hadapt.stages
+        "per_doubling": 4,  # stages per doubling of the number of edges
+        "workers": 0,  # processes fitting the stage detectors (0: one per CPU)
+        "save": True,  # write the stage detectors to stage_models.pkl (~100 MB on StreamSpot)
+    },
     "stream": {
         "enabled": True,  # replay the stream (False: static evaluation of the complete test graphs only)
         "group_size": None,  # None: all test graphs evolve simultaneously (original code)
         "snapshot_every": 10000,  # edges between two evaluation snapshots
     },
-    "evaluation": {"plot": True},
+    "evaluation": {
+        "plot": True,
+        "prefix": True,  # metrics of the test graphs truncated to the same number of edges
+    },
 }
 
 
@@ -119,6 +128,11 @@ def validate(cfg: Dict[str, Any]) -> None:
         raise ValueError("model.threshold must be 'cantelli', 'contamination' or 'validation_quantile'")
     if mod["normalize"] not in ("log", "l2", "l1", "none"):
         raise ValueError("model.normalize must be 'log', 'l2', 'l1' or 'none'")
+    sw = cfg["stagewise"]
+    if int(sw["per_doubling"]) < 1 or int(sw["workers"]) < 0:
+        raise ValueError("stagewise.per_doubling must be >= 1 and stagewise.workers >= 0")
+    if sw["enabled"] and mod.get("train_on_prefixes"):
+        raise ValueError("stagewise.enabled and model.train_on_prefixes cannot be combined")
 
 
 # ---------------------------------------------------------------------------
